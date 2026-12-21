@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Update Docker Compose services and roll back the ones that do not come up healthy.
+
+Reads the list of images with a new digest from Cup (https://github.com/sergi0g/cup). States:
+
+  CANDIDATE --(in update-notify-only)--> NOTIFY_ONLY
+  CANDIDATE --(in update-hold)---------> SKIPPED
+  CANDIDATE -> PULLING --(error)-------> PULL_FAILED
+  PULLING -> STARTING -> CHECKING -----> UPDATED
+  STARTING / CHECKING --(crashed, unhealthy, too slow)--> ROLLING_BACK
+  ROLLING_BACK -> ROLLED_BACK (and added to update-hold) | ROLLBACK_FAILED
+
+List applications with a database in update-notify-only: after a schema migration the old image may
+not start any more, so an automatic rollback is not safe for them.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import shs
+
+HEALTH_TIMEOUT = int(shs.setting("UPDATE_HEALTH_TIMEOUT", "600"))  # wait this long for "healthy"
+STABLE_TIME = int(shs.setting("UPDATE_STABLE_TIME", "60"))         # without a health check: stay up this long
+POLL = float(shs.setting("UPDATE_POLL", "10"))
+FINAL = {"SKIPPED", "NOTIFY_ONLY", "PULL_FAILED", "UPDATED", "ROLLED_BACK", "ROLLBACK_FAILED"}
+
+
+def docker(*args, cwd=None):
+    return shs.run(["docker", *args], timeout=1800, cwd=cwd)
+
+
+def inspect(name):
+    p = docker("inspect", name)
+    return json.loads(p.stdout)[0] if p.returncode == 0 else None
+
+
+def images_with_update(url):
+    with urllib.request.urlopen(url, timeout=15) as r:
+        data = json.load(r)
+    found = set()
+    for image in data.get("images", []):
+        result = image.get("result") or {}
+        # "digest" = same tag, new build. New version numbers are a human decision.
+        if image.get("in_use") and result.get("has_update") and (result.get("info") or {}).get("type") == "digest":
+            found.add(image["reference"])
+    return found
+
+
+def compose_services(images):
+    """Running compose containers that use one of the images: [(name, image, folder, service)]."""
+    found = []
+    for name in docker("ps", "--format", "{{.Names}}").stdout.split():
+        c = inspect(name) or {}
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        image = (c.get("Config") or {}).get("Image")
+        folder = labels.get("com.docker.compose.project.working_dir")
+        service = labels.get("com.docker.compose.service")
+        if image in images and service and folder and os.path.isdir(folder):
+            found.append((name, image, folder, service))
+    return found
+
+
+def wait_healthy(name):
+    """(True, "") or (False, reason)."""
+    start = time.time()
+    first_restarts = None
+    while time.time() - start <= HEALTH_TIMEOUT:
+        c = inspect(name)
+        if c is None:
+            return False, "container is gone"
+        state = c["State"]
+        if state.get("Restarting") or state.get("Status") in ("exited", "dead"):
+            return False, f"crashed (exit {state.get('ExitCode')})"
+        health = (state.get("Health") or {}).get("Status")
+        if health == "healthy":
+            return True, ""
+        if health == "unhealthy":
+            return False, "unhealthy"
+        if health is None:
+            restarts = c.get("RestartCount", 0)
+            if first_restarts is None:
+                first_restarts = restarts
+            if restarts != first_restarts:
+                return False, "restarted by itself"
+            if time.time() - start >= STABLE_TIME:
+                return True, ""
+        time.sleep(POLL)
+    return False, f"not healthy within {HEALTH_TIMEOUT} s"
+
+
+def hold(image, reason):
+    with open(shs.CONF_DIR / "update-hold", "a", encoding="utf-8") as f:
+        f.write(f"{image}  # {time.strftime('%Y-%m-%d')} rolled back: {reason}\n")
+
+
+def update(name, image, folder, service, held, notify_only):
+    """Move one service through the state machine. Returns (final state, visited states, reason)."""
+    state, visited, reason = "CANDIDATE", [], ""
+    old = (inspect(name) or {}).get("Image")     # image id before the update: the way back
+    while state not in FINAL:
+        visited.append(state)
+        if state == "CANDIDATE":
+            if name in notify_only:
+                state, reason = "NOTIFY_ONLY", "update by hand"
+            elif image in held:
+                state, reason = "SKIPPED", "on hold"
+            elif not old:
+                state, reason = "PULL_FAILED", "current image id unknown, no way back"
+            else:
+                state = "PULLING"
+        elif state == "PULLING":
+            ok = docker("compose", "pull", service, cwd=folder).returncode == 0
+            state, reason = ("STARTING", "") if ok else ("PULL_FAILED", "pull failed")
+        elif state == "STARTING":
+            ok = docker("compose", "up", "-d", service, cwd=folder).returncode == 0
+            state, reason = ("CHECKING", "") if ok else ("ROLLING_BACK", "compose up failed")
+        elif state == "CHECKING":
+            ok, reason = wait_healthy(name)
+            state = "UPDATED" if ok else "ROLLING_BACK"
+        elif state == "ROLLING_BACK":
+            docker("tag", old, image)
+            docker("compose", "up", "-d", service, cwd=folder)
+            c = inspect(name)
+            if c and c["Image"] == old and c["State"].get("Running"):
+                hold(image, reason)
+                state = "ROLLED_BACK"
+            else:
+                state = "ROLLBACK_FAILED"
+    visited.append(state)
+    return state, visited, reason
+
+
+def summary(results):
+    def names(state):
+        return [n + (f" ({r['reason']})" if state == "ROLLED_BACK" else "")
+                for n, r in results.items() if r["state"] == state]
+    texts = {"UPDATED": "updated", "ROLLED_BACK": "ROLLED BACK and on hold", "ROLLBACK_FAILED": "ROLLBACK FAILED",
+             "PULL_FAILED": "pull failed", "NOTIFY_ONLY": "new build available, update by hand"}
+    return "; ".join(f"{text}: {', '.join(names(state))}" for state, text in texts.items() if names(state))
+
+
+def main():
+    p = argparse.ArgumentParser(description="Update compose services, roll back the unhealthy ones")
+    p.add_argument("--dry-run", action="store_true", help="only list what would be updated")
+    a = p.parse_args()
+    services = compose_services(images_with_update(shs.setting("CUP_URL", "http://127.0.0.1:8000/api/v3/json")))
+    held, notify_only = shs.read_list("update-hold"), shs.read_list("update-notify-only")
+    if a.dry_run:
+        for name, image, folder, _ in services:
+            note = "notify only" if name in notify_only else "on hold" if image in held else "would update"
+            print(f"{name} ({image}) in {folder}: {note}")
+        print(f"{len(services)} service(s) with a new build")
+        return 0
+    results = {}
+    for name, image, folder, service in services:
+        state, visited, reason = update(name, image, folder, service, held, notify_only)
+        results[name] = {"image": image, "state": state, "visited": visited, "reason": reason}
+        print(f"{name}: {' -> '.join(visited)}" + (f" ({reason})" if reason else ""))
+    shs.write_json(shs.STATE_DIR / "last-update.json", {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "services": results})
+    bad = any(r["state"] in ("ROLLED_BACK", "ROLLBACK_FAILED", "PULL_FAILED") for r in results.values())
+    if summary(results):
+        shs.notify("WARNING" if bad else "INFO", "Container updates: " + summary(results))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

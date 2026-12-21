@@ -1,0 +1,47 @@
+#!/bin/bash
+# Reboots at a quiet hour, only if the system asks for it (/var/run/reboot-required) and it is safe.
+#   planned-reboot            decide, and reboot if everything allows it
+#   planned-reboot --dry-run  print the decision only
+#   planned-reboot --after    report the state after the reboot (planned-reboot-report.service)
+set -u
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+REQUIRED=${REBOOT_REQUIRED_FILE:-/var/run/reboot-required}
+PENDING="$STATE_DIR/reboot-pending"; DONE="$STATE_DIR/reboot-done"
+age() { echo $(( $(now) - $(stat -c %Y "$1") )); }
+
+if [ "${1:-}" = --after ]; then
+  [ -f "$PENDING" ] || exit 0
+  mv "$PENDING" "$DONE"
+  sleep "${AFTER_REBOOT_WAIT:-300}"                      # give the containers time to start
+  watchdog=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo none)
+  failed=$(systemctl --failed --no-legend --plain | awk '{print $1}' | xargs)
+  unhealthy=$(docker ps --filter health=unhealthy --format '{{.Names}}' | xargs)
+  level=WARNING; [ -z "$failed$unhealthy" ] && level=INFO
+  notify after-reboot "$level" "Planned reboot finished. Watchdog: $watchdog, failed units: ${failed:-none}, unhealthy containers: ${unhealthy:-none}" 0
+  exit 0
+fi
+
+reason_to_wait() {
+  local u
+  [ -f "$REQUIRED" ] || { echo "no reboot required"; return; }
+  [ -f "$DONE" ] && [ "$(age "$DONE")" -lt 259200 ] && { echo "already rebooted in the last 3 days (loop protection)"; return; }
+  [ -n "$(virsh -c qemu:///system list --state-running --name 2>/dev/null | xargs)" ] && { echo "a virtual machine is running"; return; }
+  # Do not list unattended-upgrades.service here: on Ubuntu it is always active and would block every reboot.
+  for u in ${REBOOT_BLOCKERS:-}; do systemctl is-active --quiet "$u" && { echo "$u is running"; return; }; done
+  pgrep -x 'dpkg|apt|apt-get' >/dev/null && { echo "a package upgrade is running"; return; }
+  [ "$(awk '{print int($1)}' "${UPTIME_FILE:-/proc/uptime}")" -lt 86400 ] && echo "up for less than one day"
+}
+
+wait_for=$(reason_to_wait)
+packages=$(sort -u "$REQUIRED.pkgs" 2>/dev/null | xargs | cut -c1-200)
+if [ -n "$wait_for" ]; then
+  echo "skipped: $wait_for"; log "skipped: $wait_for"
+  if [ -f "$REQUIRED" ] && [ "$(age "$REQUIRED")" -gt 172800 ]; then
+    notify reboot-postponed WARNING "A reboot has been pending for 2 days (${packages:-unknown packages}), skipped again: $wait_for" 604800
+  fi
+  exit 0
+fi
+[ "$DRY_RUN" = 1 ] && { echo "would reboot now (${packages:-unknown packages})"; exit 0; }
+now > "$PENDING"
+notify reboot INFO "Planned reboot in 1 minute, needed by: ${packages:-unknown packages}" 0
+shutdown -r +1 "planned reboot (updates)"

@@ -1,0 +1,9 @@
+[Unit]
+Description=Reboot window every night at 05:00
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

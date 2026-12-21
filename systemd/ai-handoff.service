@@ -1,0 +1,7 @@
+[Unit]
+Description=Give lasting problems to an AI session
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/ai-handoff

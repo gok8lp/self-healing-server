@@ -1,0 +1,7 @@
+[Unit]
+Description=Report new and solved problems
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/health-watch

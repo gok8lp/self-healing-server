@@ -1,0 +1,10 @@
+[Unit]
+Description=Network namespace repair every 2 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

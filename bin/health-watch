@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""List current problems, report only what changed, and hand lasting problems to an AI session.
+
+Runs every 15 minutes. A problem is handed over (AI_HANDOFF=1) when it has lasted HANDOFF_AFTER seconds,
+which gives self-heal time to fix it first.   --dry-run: print the problems, change nothing.
+"""
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import shs
+
+os.umask(0o077)      # requests, prompts and reports contain log lines: readable by root only
+
+STATE_FILE = shs.STATE_DIR / "health-watch.json"
+REQUESTS = shs.STATE_DIR / "ai-requests"
+
+
+def lines(*cmd):
+    try:
+        return shs.run(cmd).stdout.splitlines()
+    except (OSError, shs.subprocess.SubprocessError):
+        return []
+
+
+def find_problems():
+    """{key: (title, command that shows evidence or None)}"""
+    found = {}
+    for line in lines("systemctl", "--failed", "--no-legend", "--plain"):
+        if line.split():
+            unit = line.split()[0]
+            found[f"unit:{unit}"] = (f"Failed unit: {unit}", ["journalctl", "-u", unit, "-n", "40", "--no-pager"])
+    stopped = shs.read_list("intentionally-stopped")
+    for line in lines("docker", "ps", "-a", "--format", "{{.Names}}|{{.Status}}"):
+        name, _, status = line.partition("|")
+        if name in stopped or (status.startswith("Up") and "unhealthy" not in status):
+            continue
+        if "".join(lines("docker", "inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", name)).strip() == "no":
+            continue
+        kind = "Unhealthy container" if "unhealthy" in status else "Container not running"
+        found[f"container:{name}"] = (f"{kind}: {name}", ["docker", "logs", "--tail", "40", name])
+    for line in lines("df", "--output=source,pcent,target")[1:]:
+        dev, percent, mount = line.split(None, 2)
+        if dev.startswith("/dev/") and int(percent.rstrip("%")) >= int(shs.setting("DISK_FULL_PERCENT", "90")):
+            found[f"disk:{mount}"] = (f"Disk almost full: {mount}", ["df", "-h", mount])
+    try:
+        memory = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
+    except (OSError, TypeError):
+        memory = None
+    if memory is not None and memory < int(shs.setting("MIN_MEMORY_MB", "500")):
+        found["memory"] = ("Memory is low", ["ps", "aux", "--sort=-rss"])
+    return found
+
+
+def evidence(cmd):
+    try:
+        p = shs.run(cmd, timeout=20)
+    except (OSError, shs.subprocess.SubprocessError) as e:
+        return f"no evidence: {e}"
+    return (p.stdout + p.stderr)[-5000:]
+
+
+def hand_over(key, title, cmd, since):
+    minutes = (shs.now() - since) // 60
+    name = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:40]
+    shs.write_json(REQUESTS / f"{name}.json", {
+        "key": key, "title": title, "status": f"Still present after {minutes} minutes.", "evidence": evidence(cmd)})
+
+
+def main():
+    dry_run = "--dry-run" in sys.argv[1:]
+    problems = find_problems()
+    old = shs.read_json(STATE_FILE, {})
+    if dry_run:
+        print("\n".join(title for title, _ in problems.values()) or "No problems")
+        return
+    state = {k: old.get(k) or {"title": t, "since": shs.now(), "handed_over": False} for k, (t, _) in problems.items()}
+    fresh = [v["title"] for k, v in state.items() if k not in old]
+    solved = [v["title"] for k, v in old.items() if k not in state]
+    if fresh or solved:
+        groups = (("New", fresh), ("Still there", [v["title"] for k, v in state.items() if k in old]), ("Solved", solved))
+        shs.notify("WARNING" if fresh else "INFO",
+                   "\n".join(f"{name}: " + "; ".join(items) for name, items in groups if items))
+    if shs.setting("AI_HANDOFF") == "1":
+        for key, v in state.items():
+            if not v["handed_over"] and shs.now() - v["since"] >= int(shs.setting("HANDOFF_AFTER", "2700")):
+                hand_over(key, *problems[key], v["since"])
+                v["handed_over"] = True
+    shs.write_json(STATE_FILE, state)
+
+
+if __name__ == "__main__":
+    main()

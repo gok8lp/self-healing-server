@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Send one notification: notify [--level INFO|WARNING|CRITICAL] [--dry-run] "message"
+
+Goes to ntfy (NTFY_URL) and Telegram (TELEGRAM_TOKEN + TELEGRAM_CHAT_ID) if configured, and always to
+STATE_DIR/notifications.log. Every other script sends through this one, so this is the only file to
+change for another service.
+"""
+import argparse
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import shs
+
+PRIORITY = {"INFO": "2", "WARNING": "3", "CRITICAL": "5"}
+
+
+def post(url, data, headers=None):
+    urllib.request.urlopen(urllib.request.Request(url, data, headers or {}), timeout=10).close()
+
+
+def main():
+    p = argparse.ArgumentParser(description="Send one notification")
+    p.add_argument("--level", choices=PRIORITY, default="INFO")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("message")
+    a = p.parse_args()
+    if a.dry_run:
+        print(f"[{a.level}] {a.message}")
+        return 0
+    shs.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(shs.STATE_DIR / "notifications.log", "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}|{a.level}|{a.message}".replace("\n", " / ") + "\n")
+    failed = 0
+    ntfy, token, chat = (shs.setting(k) for k in ("NTFY_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID"))
+    if ntfy:
+        try:
+            post(ntfy, a.message.encode(), {"Title": f"Server: {a.level}", "Priority": PRIORITY[a.level]})
+        except OSError as e:
+            failed = 1
+            print(f"ntfy: {e}", file=sys.stderr)
+    if token and chat:
+        body = urllib.parse.urlencode({"chat_id": chat, "text": f"[{a.level}] {a.message}"[:4000]}).encode()
+        try:
+            post(f"https://api.telegram.org/bot{token}/sendMessage", body)
+        except OSError as e:                        # the error text has no URL, so the token is not printed
+            failed = 1
+            print(f"telegram: {e}", file=sys.stderr)
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

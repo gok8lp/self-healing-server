@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the restart request queue
+
+[Path]
+PathExistsGlob=/var/lib/self-healing-queue/repair/*.json
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=10
+
+[Install]
+WantedBy=multi-user.target

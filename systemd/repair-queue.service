@@ -1,0 +1,8 @@
+[Unit]
+Description=Process restart requests
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/repair-queue
+TimeoutStartSec=15min

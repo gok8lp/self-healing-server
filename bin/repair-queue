@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Let an unprivileged agent ask for a restart without giving it Docker or root access.
+
+The agent writes QUEUE_DIR/repair/<name>.json:
+  {"type": "container|service", "name": "<target>", "action": "restart", "reason": "<= 200 characters"}
+This script (root, started by repair-queue.path) checks the request and writes QUEUE_DIR/result/<name>.json.
+
+Limits: only targets in repair-allow.conf, only restart, only targets that already run, 6 actions per
+hour, 15 minutes between two restarts of one target. The agent owns the queue folder, so the folder is
+not trusted: symbolic links are never followed and file sizes are limited.
+"""
+import json
+import os
+import re
+import stat
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import shs
+
+QUEUE = shs.setting("QUEUE_DIR", "/var/lib/self-healing-queue")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+NEVER = {"docker", "ssh", "sshd", "tailscaled", "cloudflared"}   # refused even if someone allows them
+MAX_BYTES, PER_HOUR, COOLDOWN = 4096, 6, 900
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+STATE_FILE = shs.STATE_DIR / "repair-queue.json"
+DRY_RUN = "--dry-run" in sys.argv[1:]
+
+
+def allowed_targets():
+    return {tuple(x.split(":", 1)) for x in shs.read_list("repair-allow.conf") if ":" in x}
+
+
+def read_request(folder, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            raise ValueError("not a regular file, or larger than 4 KB")
+        data = json.loads(os.read(fd, MAX_BYTES).decode("utf-8"))
+    finally:
+        os.close(fd)
+    if not isinstance(data, dict) or not {"type", "name", "action"} <= set(data) <= {"type", "name", "action", "reason"}:
+        raise ValueError("invalid schema")
+    if not all(isinstance(v, str) for v in data.values()) or len(data.get("reason", "")) > 200:
+        raise ValueError("invalid value")
+    if data["type"] not in ("container", "service") or data["action"] != "restart" or not NAME.fullmatch(data["name"]):
+        raise ValueError("invalid value")
+    return data["type"], data["name"], data.get("reason", "")
+
+
+def is_running(kind, name):
+    if kind == "container":
+        return shs.run(["docker", "inspect", "-f", "{{.State.Running}}", name]).stdout.strip() == "true"
+    return shs.run(["systemctl", "is-enabled", "--", name]).stdout.strip() in ("enabled", "static", "enabled-runtime")
+
+
+def check(kind, name, state):
+    if name.removesuffix(".service") in NEVER or (kind, name) not in allowed_targets():
+        raise ValueError("target is not in repair-allow.conf")
+    if name in shs.read_list("intentionally-stopped"):
+        raise ValueError("target was stopped on purpose")
+    if not is_running(kind, name):
+        raise ValueError("target is not running; only running targets are restarted")
+    state["actions"] = [t for t in state["actions"] if shs.now() - t < 3600]
+    if len(state["actions"]) >= PER_HOUR:
+        raise ValueError(f"limit of {PER_HOUR} actions per hour reached")
+    if shs.now() - state["targets"].get(f"{kind}:{name}", 0) < COOLDOWN:
+        raise ValueError("this target was restarted less than 15 minutes ago")
+
+
+def restart(kind, name, state):
+    if DRY_RUN:
+        return
+    state["actions"].append(shs.now())
+    state["targets"][f"{kind}:{name}"] = shs.now()
+    shs.write_json(STATE_FILE, state)                       # count the attempt before making it
+    cmd = ["docker", "restart", "-t", "30", name] if kind == "container" else ["systemctl", "restart", "--", name]
+    p = shs.run(cmd, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError("restart failed: " + p.stderr.strip()[:200])
+
+
+def write_result(root, name, result):
+    folder = os.open("result", DIR_FLAGS, dir_fd=root)
+    try:
+        tmp = f".{name}.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=folder)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(result, f)
+        os.rename(tmp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    finally:
+        os.close(folder)
+
+
+def process(root, folder, filename, state):
+    safe = filename if NAME.fullmatch(filename) else "invalid.json"
+    try:
+        kind, name, reason = read_request(folder, filename)
+        check(kind, name, state)
+        restart(kind, name, state)
+        result = {"time": shs.now(), "status": "done", "target": f"{kind}:{name}"}
+        text, level = f"Repair queue: {kind} {name} restarted. Reason: {reason or '-'}", "INFO"
+    except Exception as e:                                  # one bad request must not block the queue
+        result = {"time": shs.now(), "status": "refused", "error": str(e)[:300]}
+        text, level = f"Repair queue: request {safe} refused: {str(e)[:150]}", "WARNING"
+    if DRY_RUN:
+        print(f"dry run: {safe}: {result['status']} {result.get('error', '')}".rstrip())
+        return
+    shs.log(text)
+    if level == "INFO" or shs.now() - state.get("last_refusal", 0) >= 600:
+        shs.notify(level, text)
+        if level == "WARNING":
+            state["last_refusal"] = shs.now()
+    os.unlink(filename, dir_fd=folder)
+    write_result(root, safe, result)
+
+
+def main():
+    try:
+        root = os.open(QUEUE, DIR_FLAGS)
+        folder = os.open("repair", DIR_FLAGS, dir_fd=root)
+    except OSError as e:
+        sys.exit(f"cannot open queue: {e}")
+    state = shs.read_json(STATE_FILE, {"actions": [], "targets": {}})
+    for filename in sorted(os.listdir(folder))[:20]:
+        if filename.endswith(".json") and not filename.startswith("."):
+            process(root, folder, filename, state)
+    if not DRY_RUN:
+        shs.write_json(STATE_FILE, state)
+
+
+if __name__ == "__main__":
+    main()

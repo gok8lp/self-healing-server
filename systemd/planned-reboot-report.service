@@ -1,0 +1,11 @@
+[Unit]
+Description=Report after a planned reboot
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/planned-reboot --after
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

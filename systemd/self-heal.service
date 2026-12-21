@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart what is down, unhealthy or crashed
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/self-heal
+TimeoutStartSec=15min

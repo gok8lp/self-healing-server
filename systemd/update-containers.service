@@ -1,0 +1,8 @@
+[Unit]
+Description=Update containers, roll back the unhealthy ones
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/update-containers
+TimeoutStartSec=4h

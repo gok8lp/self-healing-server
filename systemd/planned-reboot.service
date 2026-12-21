@@ -1,0 +1,7 @@
+[Unit]
+Description=Reboot if required and safe
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/planned-reboot

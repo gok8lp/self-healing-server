@@ -1,0 +1,142 @@
+#!/bin/bash
+# Repairs what a restart can repair, and knows when to stop trying. Runs every 3 minutes.
+#   self-heal             check and repair
+#   self-heal --dry-run   print what it would do, change nothing
+set -u
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+FIRST_WAIT=${FIRST_WAIT:-600}          # unhealthy this long before the first restart (then x2, x4)
+MAX_RESTARTS=${MAX_RESTARTS:-3}
+GAVE_UP_RETRY=${GAVE_UP_RETRY:-21600}  # one quiet retry every 6 hours after giving up
+WATCH_TIME=${WATCH_TIME:-3600}         # must stay healthy this long before the counter is forgotten
+SETTLE=${SETTLE:-15}
+
+# 1. systemd services that must always run
+check_services() {
+  local s
+  for s in ${CRITICAL_SERVICES-docker}; do
+    systemctl is-active --quiet "$s" && continue
+    sleep "$SETTLE"                    # a package upgrade may be restarting it right now
+    systemctl is-active --quiet "$s" && continue
+    act systemctl restart "$s"
+    [ "$DRY_RUN" = 1 ] && continue
+    sleep 3
+    if systemctl is-active --quiet "$s"; then notify "svc-$s" WARNING "$s was down and has been restarted."
+    else notify "svc-$s-fail" CRITICAL "$s is down and the restart FAILED. See: journalctl -u $s"; fi
+  done
+}
+
+# 2. Containers that crashed (exit code other than 0)
+check_exited() {
+  local c code
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    in_list "$c" intentionally-stopped && continue
+    [ "$(restart_policy "$c")" = no ] && continue
+    code=$(container "$c" '{{.State.ExitCode}}')
+    [ "$code" = 0 ] && continue
+    act docker start "$c"
+    [ "$DRY_RUN" = 1 ] && continue
+    sleep "$SETTLE"
+    if [ "$(container "$c" '{{.State.Running}}')" = true ]; then
+      notify "ct-$c" WARNING "Container $c had crashed (exit $code) and has been started."
+    else
+      notify "ct-$c-fail" CRITICAL "Container $c crashed (exit $code) and does not start."
+    fi
+  done < <(docker ps -a --filter status=exited --format '{{.Names}}')
+}
+
+# 3. Unhealthy containers: a state machine. File $STATE_DIR/health-<name> holds "STATE RESTARTS SINCE".
+#   (no file)  healthy
+#   TROUBLED   unhealthy; restart after 10, 20, 40 minutes
+#   GAVE_UP    3 restarts did not help, so the cause is probably outside the container
+#   WATCHING   healthy again; forget the counter after one good hour
+health_step() {  # health_step <container> <health status> <now>
+  local c=$1 health=$2 now=$3 f="$STATE_DIR/health-$1" state=HEALTHY n=0 since=0
+  [ -f "$f" ] && read -r state n since < "$f"
+  if [ -z "$health" ]; then rm -f "$f"; return; fi           # container gone, or has no health check
+  case "$state:$health" in
+    HEALTHY:unhealthy) echo "TROUBLED 0 $now" > "$f" ;;
+    TROUBLED:healthy)
+      if [ "$n" -eq 0 ]; then rm -f "$f"                      # recovered before any restart
+      else echo "WATCHING $n $now" > "$f"; notify "ok-$c" INFO "Container $c is healthy again after $n restart(s)."; fi ;;
+    TROUBLED:unhealthy)
+      [ $(( now - since )) -lt $(( FIRST_WAIT * (1 << n) )) ] && return
+      if [ "$n" -ge "$MAX_RESTARTS" ]; then
+        echo "GAVE_UP $n $now" > "$f"
+        notify "gaveup-$c" WARNING "Container $c: $n restarts did not help, automatic restarts stopped. The cause may be outside (ISP, VPN provider, expired subscription). See: docker logs $c" 86400
+        return
+      fi
+      act docker restart "$c"
+      echo "TROUBLED $((n + 1)) $now" > "$f"
+      notify "restart-$c-$((n + 1))" WARNING "Container $c is unhealthy, restarted ($((n + 1))/$MAX_RESTARTS)." ;;
+    GAVE_UP:healthy)
+      echo "WATCHING $n $now" > "$f"; notify "ok-$c" INFO "Container $c recovered." ;;
+    GAVE_UP:unhealthy)
+      [ $(( now - since )) -lt "$GAVE_UP_RETRY" ] && return
+      act docker restart "$c"
+      echo "GAVE_UP $n $now" > "$f"; log "$c still unhealthy, periodic retry" ;;
+    WATCHING:healthy)   [ $(( now - since )) -ge "$WATCH_TIME" ] && rm -f "$f" ;;
+    WATCHING:unhealthy) echo "TROUBLED $n $now" > "$f" ;;     # counter kept: the next wait is longer
+    *) : ;;                                                   # "starting" is neither good nor bad: wait
+  esac
+}
+
+check_health() {
+  local c f
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    [ "$(restart_policy "$c")" = no ] && continue
+    health_step "$c" "$(container "$c" '{{if .State.Health}}{{.State.Health.Status}}{{end}}')" "$(now)"
+  done < <({ docker ps --filter health=unhealthy --format '{{.Names}}'
+             for f in "$STATE_DIR"/health-*; do [ -e "$f" ] && echo "${f##*/health-}"; done; } | sort -u)
+}
+
+# 4. Disk usage now, and a forecast from the growth of the last hours
+check_disks() {
+  local dev used free mnt pct f t0 u0 grown secs left t dir="$STATE_DIR/disk-trend"
+  mkdir -p "$dir"; t=$(now)
+  [ $(( t - $(cat "$dir/last" 2>/dev/null || echo 0) )) -lt 3600 ] && return
+  echo "$t" > "$dir/last"
+  while read -r dev used free pct mnt; do
+    case "$dev" in /dev/*) ;; *) continue ;; esac
+    pct=${pct%\%}
+    if [ "$pct" -ge "${DISK_FULL_PERCENT:-90}" ]; then
+      if [ "$mnt" = / ] && [ "${DISK_CLEANUP:-0}" = 1 ]; then
+        act docker image prune -af; act docker builder prune -af; act journalctl --vacuum-size=300M
+        notify disk-root WARNING "/ was ${pct}% full; unused images, build cache and old logs were removed."
+      else
+        notify "disk-$mnt" WARNING "$mnt is ${pct}% full." 86400
+      fi
+    fi
+    f="$dir/$(echo "$mnt" | tr / _).log"
+    echo "$t $used $free" >> "$f"; tail -n 72 "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    # newest sample that is at least 6 hours old; shorter gaps are mostly noise
+    read -r t0 u0 _ < <(awk -v t="$t" 't - $1 >= 21600 {r=$0} END {print r}' "$f")
+    [ -n "${t0:-}" ] || continue
+    grown=$(( used - u0 )); secs=$(( t - t0 ))
+    [ "$grown" -gt 0 ] || continue
+    left=$(( free * secs / grown ))
+    [ "$left" -lt $(( ${DISK_FORECAST_DAYS:-3} * 86400 )) ] &&
+      notify "trend-$mnt" WARNING "$mnt will be full in about $(( left / 3600 )) hours at this rate ($(( grown * 86400 / secs / 1048576 )) GB per day). Find the growing folder: sudo du -xh --max-depth=2 $mnt | sort -h | tail" 86400
+  done < <(df -k --output=source,used,avail,pcent,target 2>/dev/null | sed 1d)
+}
+
+# 5. Internet connection
+check_network() {
+  local h last
+  [ -n "${NET_CHECK_HOSTS-1.1.1.1 8.8.8.8}" ] && [ -n "${NETWORK_SERVICE:-}" ] || return
+  for h in ${NET_CHECK_HOSTS-1.1.1.1 8.8.8.8}; do ping -c1 -W3 "$h" >/dev/null 2>&1 && return; done
+  last=$(cat "$STATE_DIR/net-restart" 2>/dev/null || echo 0)
+  [ $(( $(now) - last )) -gt 1800 ] || return
+  now > "$STATE_DIR/net-restart"
+  act systemctl restart "$NETWORK_SERVICE"
+  log "no internet, restarted $NETWORK_SERVICE"
+}
+
+check_services
+check_exited
+check_health
+check_disks
+check_network
+exit 0

@@ -1,0 +1,3 @@
+# Problems with a known cause. No AI session is started for them until the date has passed.
+# YYYY-MM-DD :: regex :: note
+#2026-01-31 :: gluetun|vpn :: VPN subscription expired

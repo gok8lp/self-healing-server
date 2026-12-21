@@ -1,0 +1,36 @@
+#!/bin/bash
+# Containers with network_mode "container:<vpn>" keep the old network namespace when the VPN container
+# restarts, so they lose their network while still looking healthy. A dependent that started BEFORE the
+# VPN container's last start is stale: restart it. Runs every 2 minutes. --dry-run changes nothing.
+set -u
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+VPN=${VPN_CONTAINER:-}
+[ -n "$VPN" ] || exit 0
+[ "$(container "$VPN" '{{.State.Health.Status}}')" = healthy ] || exit 0
+vpn_id=$(container "$VPN" '{{.Id}}'); vpn_start=$(container "$VPN" '{{.State.StartedAt}}')
+[ -n "$vpn_id" ] && [ -n "$vpn_start" ] || exit 0
+[ $(( $(now) - $(date -d "$vpn_start" +%s) )) -ge 60 ] || exit 0      # let it settle first
+
+while IFS= read -r c; do
+  [ -n "$c" ] && [ "$c" != "$VPN" ] || continue
+  mode=$(container "$c" '{{.HostConfig.NetworkMode}}')
+  case "$mode" in container:*) target=${mode#container:} ;; *) continue ;; esac
+  if [ "$target" != "$VPN" ] && [[ "$vpn_id" != "$target"* ]]; then
+    # Attached to another container, or to a deleted one. A restart cannot fix the second case.
+    docker inspect "$target" >/dev/null 2>&1 ||
+      notify "recreate-$c" WARNING "$c is attached to a deleted container. Recreate it: docker compose up -d --force-recreate"
+    continue
+  fi
+  started=$(container "$c" '{{.State.StartedAt}}')
+  [ -n "$started" ] && [[ "$started" < "$vpn_start" ]] || continue    # RFC 3339 in UTC sorts as text
+  if in_list "$c" never-restart; then
+    notify "stale-$c" WARNING "$VPN restarted and $c is still in the old network namespace. It is on the never-restart list: docker restart $c"
+    continue
+  fi
+  last=$(cat "$STATE_DIR/netns-$c" 2>/dev/null || echo 0)
+  [ $(( $(now) - last )) -lt 600 ] && continue
+  now > "$STATE_DIR/netns-$c"
+  if act docker restart -t 30 "$c"; then notify "netns-ok-$c" INFO "$c restarted because $VPN had restarted."
+  else notify "netns-fail-$c" WARNING "$c could not be restarted after $VPN restarted."; fi
+done < <(docker ps --format '{{.Names}}')
+exit 0

@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart containers left in an old VPN network namespace
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/self-healing-server/bin/netns-repair
