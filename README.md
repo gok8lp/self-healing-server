@@ -1,4 +1,6 @@
-# self-healing-server
+# mizar
+
+> **mizar**: Self-healing scripts for a Docker home server. Named after the famous double star in the Big Dipper's handle.
 
 Scripts and systemd timers that let a Docker home server fix its common problems, and stop trying when a restart cannot help. What is left goes to an AI agent for a diagnosis, then to your phone.
 
@@ -61,7 +63,7 @@ The session runs `AI_COMMAND` (default `claude -p --permission-mode plan`) as an
 Requires a Linux server with systemd 248 or newer, Docker, bash and Python 3.9 or newer. No Python packages.
 
 ```bash
-sudo git clone https://github.com/gok8lp/self-healing-server /opt/self-healing-server
+sudo git clone https://github.com/gok8lp/mizar /opt/self-healing-server
 cd /opt/self-healing-server
 sudo mkdir -p /etc/self-healing-server
 sudo cp -n conf/* /etc/self-healing-server/
